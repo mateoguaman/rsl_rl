@@ -47,6 +47,11 @@ class ActorCritic(nn.Module):
             assert len(obs[obs_group].shape) == 2, "The ActorCritic module only supports 1D observations."
             num_critic_obs += obs[obs_group].shape[-1]
 
+        # store obs dims and action dims
+        self.num_actions = num_actions
+        self.num_actor_obs = num_actor_obs
+        self.num_critic_obs = num_critic_obs
+
         # actor
         self.actor = MLP(num_actor_obs, num_actions, actor_hidden_dims, activation)
         # actor observation normalization

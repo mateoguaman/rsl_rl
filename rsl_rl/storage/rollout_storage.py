@@ -92,9 +92,12 @@ class RolloutStorage:
         # for reinforcement learning
         if self.training_type == "rl":
             self.values[self.step].copy_(transition.values)
-            self.actions_log_prob[self.step].copy_(transition.actions_log_prob.view(-1, 1))
-            self.mu[self.step].copy_(transition.action_mean)
-            self.sigma[self.step].copy_(transition.action_sigma)
+            if transition.actions_log_prob is not None:
+                self.actions_log_prob[self.step].copy_(transition.actions_log_prob.view(-1, 1))
+            if transition.action_mean is not None:
+                self.mu[self.step].copy_(transition.action_mean)
+            if transition.action_sigma is not None:
+                self.sigma[self.step].copy_(transition.action_sigma)
 
         # For RNN networks
         self._save_hidden_states(transition.hidden_states)

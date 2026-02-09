@@ -7,6 +7,7 @@
 
 from .actor_critic import ActorCritic
 from .actor_critic_recurrent import ActorCriticRecurrent
+from .flow_actor_critic import FlowActorCritic
 from .rnd import *
 from .student_teacher import StudentTeacher
 from .student_teacher_recurrent import StudentTeacherRecurrent
@@ -15,6 +16,7 @@ from .symmetry import *
 __all__ = [
     "ActorCritic",
     "ActorCriticRecurrent",
+    "FlowActorCritic",
     "StudentTeacher",
     "StudentTeacherRecurrent",
 ]

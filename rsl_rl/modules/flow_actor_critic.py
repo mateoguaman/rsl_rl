@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-# from torch.distributions import Normal
 
 from rsl_rl.networks import MLP, EmpiricalNormalization
 
@@ -28,6 +27,13 @@ class FlowActorCritic(nn.Module):
         integration_steps=50,
         inference_integration_steps=5,
         activation="elu",
+        # --- Ablation parameters ---
+        policy_output_scale=1.0,
+        actor_last_layer_scale=None,
+        actor_depth=None,
+        actor_width=None,
+        critic_depth=None,
+        critic_width=None,
         **kwargs,
     ):
         if kwargs:
@@ -36,6 +42,22 @@ class FlowActorCritic(nn.Module):
                 + str([key for key in kwargs.keys()])
             )
         super().__init__()
+
+        # --- Apply depth/width convenience overrides ---
+        if actor_depth is not None and actor_width is not None:
+            actor_hidden_dims = [actor_width] * actor_depth
+        elif actor_depth is not None or actor_width is not None:
+            print(
+                "WARNING: Both actor_depth and actor_width must be set to override actor_hidden_dims. "
+                "Using the provided actor_hidden_dims instead."
+            )
+        if critic_depth is not None and critic_width is not None:
+            critic_hidden_dims = [critic_width] * critic_depth
+        elif critic_depth is not None or critic_width is not None:
+            print(
+                "WARNING: Both critic_depth and critic_width must be set to override critic_hidden_dims. "
+                "Using the provided critic_hidden_dims instead."
+            )
 
         # get the observation dimensions
         self.obs_groups = obs_groups
@@ -53,6 +75,7 @@ class FlowActorCritic(nn.Module):
 
         self.integration_steps = integration_steps
         self.inference_integration_steps = inference_integration_steps
+        self.policy_output_scale = policy_output_scale
 
         # store obs dims and action dims
         self.num_actions = num_actions
@@ -61,10 +84,10 @@ class FlowActorCritic(nn.Module):
 
         # actor
         self.actor = MLP(
-            num_actor_obs+num_actions+time_emb_dim, 
-            num_actions, 
-            actor_hidden_dims, 
-            activation
+            num_actor_obs + num_actions + time_emb_dim,
+            num_actions,
+            actor_hidden_dims,
+            activation,
         )
         # actor observation normalization
         self.actor_obs_normalization = actor_obs_normalization
@@ -72,7 +95,22 @@ class FlowActorCritic(nn.Module):
             self.actor_obs_normalizer = EmpiricalNormalization(num_actor_obs)
         else:
             self.actor_obs_normalizer = torch.nn.Identity()
+
+        # Optionally re-initialize the last linear layer of the actor
+        if actor_last_layer_scale is not None:
+            last_linear = None
+            for module in self.actor.modules():
+                if isinstance(module, nn.Linear):
+                    last_linear = module
+            if last_linear is not None:
+                nn.init.orthogonal_(last_linear.weight, gain=actor_last_layer_scale)
+                nn.init.zeros_(last_linear.bias)
+
         print(f"Actor MLP: {self.actor}")
+        if policy_output_scale != 1.0:
+            print(f"  policy_output_scale: {policy_output_scale}")
+        if actor_last_layer_scale is not None:
+            print(f"  actor_last_layer_scale: {actor_last_layer_scale}")
 
         # critic
         self.critic = MLP(num_critic_obs, 1, critic_hidden_dims, activation)
@@ -93,7 +131,7 @@ class FlowActorCritic(nn.Module):
     def embed_timestep(self, t):
         # Implementation from https://github.com/akanazawa/fpo/blob/418c2554f7cd22d52e14c07d951280929d73bf2f/playground/src/flow_policy/fpo.py#L163
         # t: (b, 1)
-        freqs = 2**torch.arange(self.time_emb_dim//2, device=t.device)
+        freqs = 2 ** torch.arange(self.time_emb_dim // 2, device=t.device)
         scaled_t = t * freqs
         return torch.cat([torch.cos(scaled_t), torch.sin(scaled_t)], dim=-1)
 
@@ -115,7 +153,7 @@ class FlowActorCritic(nn.Module):
         t_emb = self.embed_timestep(timestep_batch)
         actor_input = torch.cat([obs_batch, noisy_action_batch, t_emb], dim=-1)
         pred_vel = self.actor(actor_input)
-        return pred_vel
+        return pred_vel * self.policy_output_scale
 
     def ode_integration(self, obs, num_steps):
         # Sample random noise of the dimensionality of the actions
@@ -124,16 +162,15 @@ class FlowActorCritic(nn.Module):
         dt = 1.0 / num_steps
 
         for i in range(num_steps):
-            t = torch.full((batch_size, 1), i*dt, device=obs.device)
+            t = torch.full((batch_size, 1), i * dt, device=obs.device)
             pred_vel = self.predict_velocity(obs, x, t)
             x = x + dt * pred_vel  # Euler integration
-        
+
         return x
 
     def act(self, obs, **kwargs):
         obs = self.get_actor_obs(obs)
         obs = self.actor_obs_normalizer(obs)
-        # self.update_distribution(obs)
         action = self.ode_integration(obs, self.integration_steps)
         return action
 

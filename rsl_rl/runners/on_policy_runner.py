@@ -78,6 +78,7 @@ class OnPolicyRunner:
         lenbuffer = deque(maxlen=100)
         cur_reward_sum = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
         cur_episode_length = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
+        rollout_entropy = 0.0
 
         # create buffers for logging extrinsic and intrinsic rewards
         if self.alg.rnd:
@@ -96,11 +97,14 @@ class OnPolicyRunner:
         tot_iter = start_iter + num_learning_iterations
         for it in range(start_iter, tot_iter):
             start = time.time()
+            rollout_entropy = 0.0
             # Rollout
             with torch.inference_mode():
                 for _ in range(self.num_steps_per_env):
                     # Sample actions
                     actions = self.alg.act(obs)
+                    if hasattr(self.alg.policy, "entropy"):
+                        rollout_entropy += self.alg.policy.entropy.mean().item()
                     # Step the environment
                     obs, rewards, dones, extras = self.env.step(actions.to(self.env.device))
                     # Move to device
@@ -147,6 +151,7 @@ class OnPolicyRunner:
 
             # update policy
             loss_dict = self.alg.update()
+            rollout_entropy /= self.num_steps_per_env
 
             # periodic curriculum reset
             curriculum_reset_interval = self.cfg.get("curriculum_reset_interval", 0)
@@ -223,6 +228,7 @@ class OnPolicyRunner:
         # -- Policy
         if hasattr(self.alg.policy, "action_std"):
             self.writer.add_scalar("Policy/mean_noise_std", mean_std.item(), locs["it"])
+        self.writer.add_scalar("Policy/rollout_entropy", locs["rollout_entropy"], locs["it"])
 
         # -- Performance
         self.writer.add_scalar("Perf/total_fps", fps, locs["it"])

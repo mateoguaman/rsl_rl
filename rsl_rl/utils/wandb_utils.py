@@ -34,8 +34,17 @@ class WandbSummaryWriter(SummaryWriter):
         except KeyError:
             entity = None
 
+        # Build wandb.init kwargs. When a run_id is provided (e.g. SLURM_JOB_ID),
+        # use it as a deterministic wandb run ID so that requeued jobs resume the
+        # same wandb run instead of creating a new one.
+        wandb_kwargs = dict(project=project, entity=entity, name=run_name)
+        run_id = cfg.get("run_id")
+        if run_id is not None:
+            wandb_kwargs["id"] = f"slurm-{run_id}"
+            wandb_kwargs["resume"] = "allow"
+
         # Initialize wandb
-        wandb.init(project=project, entity=entity, name=run_name)
+        wandb.init(**wandb_kwargs)
 
         # Add log directory to wandb
         wandb.config.update({"log_dir": log_dir})

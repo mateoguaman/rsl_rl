@@ -34,6 +34,8 @@ class FlowActorCritic(nn.Module):
         actor_width=None,
         critic_depth=None,
         critic_width=None,
+        parameterization="velocity",
+        sigma_min=1e-5,
         **kwargs,
     ):
         if kwargs:
@@ -73,6 +75,12 @@ class FlowActorCritic(nn.Module):
         self.time_emb_dim = time_emb_dim
         assert time_emb_dim % 2 == 0, "The dimension of the timestep embedding must be an even number."
 
+        assert parameterization in ("velocity", "epsilon", "data"), (
+            f"Unknown parameterization '{parameterization}'. Must be 'velocity', 'epsilon', or 'data'."
+        )
+        self.parameterization = parameterization
+        self.sigma_min = sigma_min
+
         self.integration_steps = integration_steps
         self.inference_integration_steps = inference_integration_steps
         self.policy_output_scale = policy_output_scale
@@ -107,6 +115,7 @@ class FlowActorCritic(nn.Module):
                 nn.init.zeros_(last_linear.bias)
 
         print(f"Actor MLP: {self.actor}")
+        print(f"  parameterization: {parameterization}")
         if policy_output_scale != 1.0:
             print(f"  policy_output_scale: {policy_output_scale}")
         if actor_last_layer_scale is not None:
@@ -135,8 +144,41 @@ class FlowActorCritic(nn.Module):
         scaled_t = t * freqs
         return torch.cat([torch.cos(scaled_t), torch.sin(scaled_t)], dim=-1)
 
+    def predict_raw(self, obs_batch, noisy_action_batch, timestep_batch):
+        """Return the raw network output without parameterization conversion.
+
+        Depending on ``self.parameterization``, this output represents:
+        - ``"velocity"``: predicted velocity ``v_hat``
+        - ``"epsilon"``: predicted noise ``eps_hat``
+        - ``"data"``: predicted clean action ``a_hat``
+
+        Use this for computing CFM training losses (where prediction and target
+        must be in the same space). For ODE integration, use ``predict_velocity``
+        which converts to velocity.
+
+        Args:
+            obs_batch: Normalized flat actor observations, shape ``(batch, obs_dim)``.
+            noisy_action_batch: Noised actions ``x_tau``, shape ``(batch, action_dim)``.
+            timestep_batch: Flow timesteps ``tau``, shape ``(batch, 1)``.
+
+        Returns:
+            Raw prediction, shape ``(batch, action_dim)``.
+        """
+        t_emb = self.embed_timestep(timestep_batch)
+        actor_input = torch.cat([obs_batch, noisy_action_batch, t_emb], dim=-1)
+        return self.actor(actor_input) * self.policy_output_scale
+
     def predict_velocity(self, obs_batch, noisy_action_batch, timestep_batch):
-        """Predict the velocity field for the given observations, noisy actions, and timesteps.
+        """Predict the velocity field for ODE integration.
+
+        Calls ``predict_raw`` and converts to velocity based on the parameterization:
+
+        - ``"velocity"``: returns raw output directly.
+        - ``"epsilon"``: ``v = (x_tau - eps_hat) / tau``.
+          Derivation: from ``x_tau = tau*a + sigma_tau*eps``, estimating eps gives
+          ``v = (x_tau - eps_hat) / tau`` (sigma_min terms cancel exactly).
+        - ``"data"``: ``v = (a_hat - (1-sigma_min)*x_tau) / sigma_tau``.
+          where ``sigma_tau = 1 - (1 - sigma_min) * tau``.
 
         Note: This method expects normalized, flat observation tensors. Callers must apply
         ``get_actor_obs`` and ``actor_obs_normalizer`` before passing observations here.
@@ -144,16 +186,33 @@ class FlowActorCritic(nn.Module):
 
         Args:
             obs_batch: Normalized flat actor observations, shape ``(batch, obs_dim)``.
-            noisy_action_batch: Noised actions, shape ``(batch, action_dim)``.
-            timestep_batch: Flow timesteps, shape ``(batch, 1)``.
+            noisy_action_batch: Noised actions ``x_tau``, shape ``(batch, action_dim)``.
+            timestep_batch: Flow timesteps ``tau``, shape ``(batch, 1)``.
 
         Returns:
             Predicted velocity, shape ``(batch, action_dim)``.
         """
-        t_emb = self.embed_timestep(timestep_batch)
-        actor_input = torch.cat([obs_batch, noisy_action_batch, t_emb], dim=-1)
-        pred_vel = self.actor(actor_input)
-        return pred_vel * self.policy_output_scale
+        raw = self.predict_raw(obs_batch, noisy_action_batch, timestep_batch)
+
+        if self.parameterization == "velocity":
+            return raw
+
+        elif self.parameterization == "epsilon":
+            # v = (x_tau - eps_hat) / tau
+            tau = timestep_batch  # (batch, 1)
+            tau_safe = torch.clamp(tau, min=1e-5)  # avoid division by zero at tau=0
+            return (noisy_action_batch - raw) / tau_safe
+
+        elif self.parameterization == "data":
+            # v = (a_hat - (1 - sigma_min) * x_tau) / sigma_tau
+            tau = timestep_batch  # (batch, 1)
+            one_minus_sm = 1.0 - self.sigma_min
+            sigma_tau = 1.0 - one_minus_sm * tau
+            sigma_tau_safe = torch.clamp(sigma_tau, min=1e-5)
+            return (raw - one_minus_sm * noisy_action_batch) / sigma_tau_safe
+
+        else:
+            raise ValueError(f"Unknown parameterization '{self.parameterization}'")
 
     def ode_integration(self, obs, num_steps):
         # Sample random noise of the dimensionality of the actions
@@ -164,7 +223,7 @@ class FlowActorCritic(nn.Module):
         for i in range(num_steps):
             t = torch.full((batch_size, 1), i * dt, device=obs.device)
             pred_vel = self.predict_velocity(obs, x, t)
-            x = x + dt * pred_vel  # Euler integration
+            x = x + dt * pred_vel
 
         return x
 

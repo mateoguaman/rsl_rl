@@ -148,6 +148,12 @@ class OnPolicyRunner:
             # update policy
             loss_dict = self.alg.update()
 
+            # periodic curriculum reset
+            curriculum_reset_interval = self.cfg.get("curriculum_reset_interval", 0)
+            if curriculum_reset_interval > 0 and (it + 1) % curriculum_reset_interval == 0:
+                print(f"[OnPolicyRunner] Resetting curriculum statistics at iteration {it + 1}")
+                self._reset_curriculum_state()
+
             stop = time.time()
             learn_time = stop - start
             self.current_learning_iteration = it
@@ -302,6 +308,11 @@ class OnPolicyRunner:
         if hasattr(self.alg, "rnd") and self.alg.rnd:
             saved_dict["rnd_state_dict"] = self.alg.rnd.state_dict()
             saved_dict["rnd_optimizer_state_dict"] = self.alg.rnd_optimizer.state_dict()
+        # -- Save curriculum state if enabled
+        if self.cfg.get("save_curriculum_state", True):
+            curriculum_state = self._get_curriculum_state()
+            if curriculum_state is not None:
+                saved_dict["curriculum_state"] = curriculum_state
         torch.save(saved_dict, path)
 
         # upload model to external logging service
@@ -325,6 +336,12 @@ class OnPolicyRunner:
         # -- load current learning iteration
         if resumed_training:
             self.current_learning_iteration = loaded_dict["iter"]
+        # -- Restore curriculum state unless reset_curriculum_on_load is True
+        if not self.cfg.get("reset_curriculum_on_load", True) and "curriculum_state" in loaded_dict:
+            self._set_curriculum_state(loaded_dict["curriculum_state"])
+            print("[OnPolicyRunner] Restored curriculum state from checkpoint.")
+        elif "curriculum_state" in loaded_dict:
+            print("[OnPolicyRunner] Curriculum state found in checkpoint but reset_curriculum_on_load=True; starting fresh.")
         return loaded_dict["infos"]
 
     def get_inference_policy(self, device=None):
@@ -353,6 +370,47 @@ class OnPolicyRunner:
     """
     Helper functions.
     """
+
+    def _get_curriculum_state(self) -> dict | None:
+        """Collect state dicts from all curriculum terms that support serialization."""
+        unwrapped = getattr(self.env, "unwrapped", None)
+        if unwrapped is None or not hasattr(unwrapped, "curriculum_manager"):
+            return None
+        cm = unwrapped.curriculum_manager
+        state = {}
+        for name, term_cfg in zip(cm._term_names, cm._term_cfgs):
+            term = term_cfg.func
+            if hasattr(term, "state_dict"):
+                state[name] = term.state_dict()
+        # Also save common_step_counter
+        if hasattr(unwrapped, "common_step_counter"):
+            state["__common_step_counter__"] = unwrapped.common_step_counter
+        return state if state else None
+
+    def _set_curriculum_state(self, state: dict):
+        """Restore state dicts to all curriculum terms that support deserialization."""
+        unwrapped = getattr(self.env, "unwrapped", None)
+        if unwrapped is None or not hasattr(unwrapped, "curriculum_manager"):
+            return
+        cm = unwrapped.curriculum_manager
+        for name, term_cfg in zip(cm._term_names, cm._term_cfgs):
+            term = term_cfg.func
+            if name in state and hasattr(term, "load_state_dict"):
+                term.load_state_dict(state[name])
+        # Restore common_step_counter
+        if "__common_step_counter__" in state and hasattr(unwrapped, "common_step_counter"):
+            unwrapped.common_step_counter = state["__common_step_counter__"]
+
+    def _reset_curriculum_state(self):
+        """Reset all curriculum term statistics to initial empty state."""
+        unwrapped = getattr(self.env, "unwrapped", None)
+        if unwrapped is None or not hasattr(unwrapped, "curriculum_manager"):
+            return
+        cm = unwrapped.curriculum_manager
+        for term_cfg in cm._term_cfgs:
+            term = term_cfg.func
+            if hasattr(term, "reset_curriculum_state"):
+                term.reset_curriculum_state()
 
     def _configure_multi_gpu(self):
         """Configure multi-gpu training."""
@@ -426,6 +484,9 @@ class OnPolicyRunner:
 
         # initialize the algorithm
         alg_class = eval(self.alg_cfg.pop("class_name"))
+        # Default lr_decay_total_iters to max_iterations if not explicitly set (FPO only)
+        if alg_class is FPO and self.alg_cfg.get("lr_decay_total_iters") is None and "max_iterations" in self.cfg:
+            self.alg_cfg["lr_decay_total_iters"] = self.cfg["max_iterations"]
         alg: PPO | FPO = alg_class(actor_critic, device=self.device, **self.alg_cfg, multi_gpu_cfg=self.multi_gpu_cfg)
 
         # initialize the storage

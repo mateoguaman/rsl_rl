@@ -69,6 +69,8 @@ class FPO:
         num_mc_samples=16,
         device="cpu",
         normalize_advantage_per_mini_batch=False,
+        # CNN parameters
+        share_cnn_encoders=False,
         # --- Ablation parameters ---
         cfm_loss_mode="u",
         discretize_timesteps=False,

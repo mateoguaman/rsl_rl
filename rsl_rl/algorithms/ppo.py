@@ -39,6 +39,8 @@ class PPO:
         desired_kl=0.01,
         device="cpu",
         normalize_advantage_per_mini_batch=False,
+        # CNN parameters
+        share_cnn_encoders=False,
         # RND parameters
         rnd_cfg: dict | None = None,
         # Symmetry parameters
